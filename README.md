@@ -1,45 +1,27 @@
-# AI-агент службы поддержки
-
+# Help Desk на Yandex AI Studio
 
 [![hexlet-check](https://github.com/rustic0la/llm-developer-project-425/actions/workflows/hexlet-check.yml/badge.svg)](https://github.com/rustic0la/llm-developer-project-425/actions)
 
-Соберите Help Desk-агента на Yandex AI Studio: почтовый агент (IMAP/SMTP) принимает
-обращения сотрудников, ищет ответ в корпоративной базе знаний (RAG) и при необходимости
-заводит тикет и сохраняет переписку в YDB Serverless. По пути освоите агента в AI Studio
-(Responses API), собственный MCP-инструмент, workflow по расписанию, RAG, защиту от
-prompt injection и PII-утечек, а также наблюдаемость (трейсы и токены). Решение
-разворачивается в вашем аккаунте Yandex Cloud (Cloud Functions, Workflows, MCP Hub,
-Lockbox). Сдача — репозиторий с конфигами и рабочий почтовый агент.
+## Секреты Lockbox
 
-Учебный проект Хекслета: https://ru.hexlet.io/programs/llm-developer
-Как это должно работать: 
+Для деплоя запишите в `./.env` идентификаторы секретов по шаблону `./.env.example`. Значения для Cloud Functions хранятся в Lockbox под ключом `value`.
 
-## Стек
+| Секрет | Переменная для ID | Что хранится под `value` |
+| --- | --- | --- |
+| `ydb-endpoint` | `YDB_ENDPOINT_SECRET_ID` | gRPC-адрес YDB для `YDB_ENDPOINT` |
+| `ydb-database` | `YDB_DATABASE_SECRET_ID` | Путь к базе для `YDB_DATABASE` |
+| `ai-studio-api-key` | `AI_STUDIO_API_KEY_SECRET_ID` | `AI_STUDIO_API_KEY` для прямых вызовов через SDK. При авторизации через сервисный аккаунт и metadata service секрет опционален. |
 
-- Разное
+Секрет `app-password` добавляется при настройке почтового workflow.
 
-## Установка
+## Доступ в Yandex Cloud
 
-<!-- Опишите установку: клонирование, зависимости, переменные окружения -->
+Роли сервисного аккаунта `ai-studio-sa` в каталоге:
 
-```bash
-git clone https://github.com/rustic0la/llm-developer-project-425.git
-cd llm-developer-project-425
-```
+- `functions.functionInvoker`
+- `serverless.mcpGateways.invoker`
+- `lockbox.payloadViewer`
+- `ai.languageModels.user`
+- `ydb.editor`
 
-## Использование
-
-<!-- Добавьте примеры запуска и запись asciinema — именно это смотрит работодатель -->
-
----
-
-<details>
-<summary>Автоматические тесты Хекслета</summary>
-
-Тесты запускаются на каждый коммит. За запуск отвечает файл `.github/workflows/hexlet-check.yml` — не удаляйте и не переименовывайте ни его, ни репозиторий.
-
-</details>
-
-## О Хекслете
-
-[Хекслет](https://ru.hexlet.io/) — школа программирования: авторские программы обучения с практикой, поддержкой наставников и реальными проектами, которые остаются в резюме. Этот репозиторий — один из таких проектов.
+Агент `help-desk` настраивается в Agent Atelier. Сохраните его `agent_id`. Сервисный аккаунт используется для авторизации вызывающего компонента.
