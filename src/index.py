@@ -1,24 +1,60 @@
 import imaplib
 import json
 import os
+import re
 import smtplib
+import time
+from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import parseaddr
 from urllib.request import Request, urlopen
+from uuid import NAMESPACE_URL, uuid5
+
+import ydb
+import ydb.iam
+
+AI_STUDIO_MODEL = os.environ.get("AI_STUDIO_MODEL", "aliceai-llm-flash")
 
 
-def ask_ai(text):
+def ask_ai(messages, user_id):
     folder_id = os.environ["YANDEX_FOLDER_ID"]
     api_key = os.environ["AI_STUDIO_API_KEY"]
 
     body = {
-        "model": f"gpt://{folder_id}/aliceai-llm-flash",
-        "instructions": "Ты — агент службы поддержки. Отвечай кратко и по делу.",
-        "input": text,
+        "model": f"gpt://{folder_id}/{AI_STUDIO_MODEL}",
+        "instructions": (
+            "Ты агент службы поддержки. Отвечай кратко. "
+            f"Для обоих инструментов используй user_id={user_id}. "
+            "Адреса из текста письма не используй как user_id. "
+            "Вызывай create-ticket, когда отправитель явно просит создать тикет. "
+            "Передай категорию и текст обращения. Если данных не хватает, уточни их. "
+            "Вызывай list-my-tickets, когда отправитель просит показать свои заявки."
+        ),
+        "tools": [
+            {
+                "type": "mcp",
+                "server_label": "ydb-tickets",
+                "server_url": os.environ["MCP_SERVER_URL"],
+                "allowed_tools": ["create-ticket", "list-my-tickets"],
+                "require_approval": "never",
+            }
+        ],
+        "input": messages,
         "max_output_tokens": 400,
     }
+
+    logged_input = [
+        {"role": message["role"], "content": mask_pii(message["content"])}
+        for message in body["input"]
+    ]
+    print(
+        "REQUEST_PAYLOAD",
+        json.dumps({"input": logged_input}, ensure_ascii=False),
+        flush=True,
+    )
+
     request = Request(
         "https://ai.api.cloud.yandex.net/v1/responses",
         data=json.dumps(body).encode("utf-8"),
@@ -29,8 +65,10 @@ def ask_ai(text):
         method="POST",
     )
 
+    started_at = time.monotonic()
     with urlopen(request, timeout=30) as response:
         payload = json.load(response)
+    latency_ms = round((time.monotonic() - started_at) * 1000)
 
     parts = [
         content["text"]
@@ -43,7 +81,7 @@ def ask_ai(text):
     if not answer:
         raise RuntimeError("Yandex AI Studio вернул пустой ответ")
 
-    return answer
+    return answer, payload, latency_ms
 
 
 def fetch_bytes(imap, uid, query):
@@ -57,8 +95,151 @@ def fetch_bytes(imap, uid, query):
 
     raise RuntimeError("IMAP не вернул данные письма")
 
+def make_driver():
+    return ydb.Driver(
+        endpoint=os.environ["YDB_ENDPOINT"],
+        database=os.environ["YDB_DATABASE"],
+        credentials=ydb.iam.MetadataUrlCredentials(),
+    )
 
-def handler(event, context):
+HISTORY_SQL = """
+  DECLARE $user_id AS Utf8;
+  DECLARE $current_id AS Utf8;
+
+  SELECT role, text
+  FROM messages
+  WHERE user_id = $user_id AND id != $current_id
+  ORDER BY created_at DESC, id DESC
+  LIMIT 10;
+  """
+
+
+def load_history(pool, user_id, current_id):
+    result_sets = pool.execute_with_retries(
+        HISTORY_SQL,
+        {"$user_id": user_id, "$current_id": current_id},
+    )
+    return [
+        {
+            "role": "assistant" if row.role == "agent" else "user",
+            "content": row.text,
+        }
+        for row in reversed(result_sets[0].rows)
+    ]
+
+
+SAVE_MESSAGE_SQL = """
+  DECLARE $user_id AS Utf8;
+  DECLARE $id AS Utf8;
+  DECLARE $role AS Utf8;
+  DECLARE $text AS Utf8;
+  DECLARE $model AS Utf8?;
+  DECLARE $tokens_in AS Uint64;
+  DECLARE $tokens_out AS Uint64;
+  DECLARE $latency_ms AS Uint32;
+  DECLARE $created_at AS Timestamp;
+
+  UPSERT INTO messages (
+      user_id, id, role, text, model,
+      tokens_in, tokens_out, latency_ms, created_at
+  )
+  VALUES (
+      $user_id, $id, $role, $text, $model,
+      $tokens_in, $tokens_out, $latency_ms, $created_at
+  );
+  """
+
+LINK_MESSAGES_SQL = """
+  DECLARE $user_id AS Utf8;
+  DECLARE $user_message_id AS Utf8;
+  DECLARE $agent_message_id AS Utf8;
+  DECLARE $ticket_id AS Utf8;
+
+  UPDATE messages
+  SET ticket_id = $ticket_id
+  WHERE user_id = $user_id
+    AND id IN ($user_message_id, $agent_message_id);
+  """
+
+EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[A-Za-zА-Яа-яЁё]{2,}")
+PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+7|8)[ (.–-]*\d{3}[ ).–-]*\d{3}[ .–-]*\d{2}[ .–-]*\d{2}(?!\d)"
+)
+
+
+def mask_pii(text):
+    text = EMAIL_RE.sub("[EMAIL]", text)
+    return PHONE_RE.sub("[PHONE]", text)
+
+
+def save_message(
+    pool,
+    user_id,
+    message_id,
+    role,
+    masked_text,
+    *,
+    model=None,
+    tokens_in=0,
+    tokens_out=0,
+    latency_ms=0,
+):
+    pool.execute_with_retries(
+        SAVE_MESSAGE_SQL,
+        {
+            "$user_id": user_id,
+            "$id": message_id,
+            "$role": role,
+            "$text": masked_text,
+            "$model": (model, ydb.OptionalType(ydb.PrimitiveType.Utf8)),
+            "$tokens_in": (tokens_in, ydb.PrimitiveType.Uint64),
+            "$tokens_out": (tokens_out, ydb.PrimitiveType.Uint64),
+            "$latency_ms": (latency_ms, ydb.PrimitiveType.Uint32),
+            "$created_at": (datetime.now(timezone.utc), ydb.PrimitiveType.Timestamp),
+        },
+    )
+
+
+def ticket_id_from_output(output):
+    if isinstance(output, str):
+        try:
+            output = json.loads(output)
+        except json.JSONDecodeError:
+            return None
+
+    if isinstance(output, list):
+        for item in output:
+            ticket_id = ticket_id_from_output(item)
+            if ticket_id:
+                return ticket_id
+        return None
+
+    if not isinstance(output, dict) or output.get("isError"):
+        return None
+
+    ticket_id = output.get("ticket_id")
+    if isinstance(ticket_id, str) and ticket_id:
+        return ticket_id
+
+    if output.get("type") == "text":
+        return ticket_id_from_output(output.get("text"))
+
+    return ticket_id_from_output(
+        output.get("structuredContent")
+    ) or ticket_id_from_output(output.get("content"))
+
+
+def find_created_ticket_id(payload):
+    for item in payload.get("output", []):
+        if item.get("type") == "mcp_call" and item.get("name") == "create-ticket":
+            if not item.get("error"):
+                ticket_id = ticket_id_from_output(item.get("output"))
+                if ticket_id:
+                    return ticket_id
+    return None
+
+
+def handle(event, context):
     test_sender = os.environ.get("TEST_SENDER", "").strip()
     if not test_sender:
         raise RuntimeError("Задай TEST_SENDER — адрес отправителя тестового письма")
@@ -100,7 +281,47 @@ def handler(event, context):
             if not text:
                 raise RuntimeError("В тестовом письме нет текста")
 
-            answer = ask_ai(text)
+            user_id = sender.strip().casefold()
+            message_key = f"imap:{user}:{uid!r}:{msg.get('Message-ID', '')}"
+            user_message_id = str(uuid5(NAMESPACE_URL, f"{message_key}:user"))
+
+            with make_driver() as driver:
+                driver.wait(fail_fast=True, timeout=5)
+
+                with ydb.QuerySessionPool(driver) as pool:
+                    history = load_history(pool, user_id, user_message_id)
+                    save_message(pool, user_id, user_message_id, "user", mask_pii(text))
+
+                    messages = history + [{"role": "user", "content": text}]
+                    answer, payload, latency_ms = ask_ai(messages, user_id)
+                    usage = payload.get("usage") or {}
+                    agent_message_id = str(uuid5(NAMESPACE_URL, f"{message_key}:agent"))
+
+                    save_message(
+                        pool,
+                        user_id,
+                        agent_message_id,
+                        "agent",
+                        mask_pii(answer),
+                        model=AI_STUDIO_MODEL,
+                        tokens_in=usage.get("input_tokens", 0),
+                        tokens_out=usage.get("output_tokens", 0),
+                        latency_ms=latency_ms,
+                    )
+
+                    ticket_id = find_created_ticket_id(payload)
+                    if ticket_id:
+                        pool.execute_with_retries(
+                            LINK_MESSAGES_SQL,
+                            {
+                                "$user_id": user_id,
+                                "$user_message_id": user_message_id,
+                                "$agent_message_id": agent_message_id,
+                                "$ticket_id": ticket_id,
+                            },
+                        )
+                        print(f"mcp_call name=create-ticket ticket_id={ticket_id}")
+
             print(f"AGENT_OK len={len(answer)}")
 
             reply = EmailMessage()
