@@ -1,0 +1,75 @@
+yawl: "0.1"
+start: select_overdue
+steps:
+  select_overdue:
+    databaseQuery:
+      connection:
+        type: YDB
+        host: ydb.serverless.yandexcloud.net
+        port: 2135
+        database: "/ru-central1/b1gprb9fudl44pgnevea/etn9crt6ft9rcir4tig8"
+        ssl: true
+        iam: true
+      query: |
+        SELECT id, category, text, created_at
+        FROM tickets
+        WHERE status = "open"u
+          AND created_at < CurrentUtcTimestamp() - Interval("P1D")
+        ORDER BY created_at;
+      mode: QUERY
+      output: '\({overdue_tickets: (.ResultSets[0] // [])})'
+      next: check_overdue
+  check_overdue:
+    switch:
+      choices:
+        - condition: '(.overdue_tickets | length) == 0'
+          next: done
+        - condition: "true"
+          next: build_digest
+  build_digest:
+    foundationModelsCall:
+      modelUrl: gpt://b1gp7ne9u4k26n1cmjc5/yandexgpt/latest
+      dataLoggingEnabled: false
+      generate:
+        temperature: 0.2
+        maxTokens: 700
+        messages:
+          messages:
+            - role: system
+              text: >-
+                Составь краткий дайджест просроченных тикетов для оператора.
+                Для каждого укажи ID, категорию и суть обращения.
+                Используй только сведения из переданного списка.
+            - role: user
+              text: '\(.overdue_tickets | tojson)'
+      output: '\({digest: .alternatives[0].message.text})'
+      next: mark_escalated
+  mark_escalated:
+    databaseQuery:
+      connection:
+        type: YDB
+        host: ydb.serverless.yandexcloud.net
+        port: 2135
+        database: "/ru-central1/b1gprb9fudl44pgnevea/etn9crt6ft9rcir4tig8"
+        ssl: true
+        iam: true
+      query: |
+        UPDATE tickets
+        SET status = "escalated"u, updated_at = CurrentUtcTimestamp()
+        WHERE status = "open"u
+          AND created_at < CurrentUtcTimestamp() - Interval("P1D")
+          AND id IN (\(.overdue_tickets | map(.id | @json + "u") | join(", ")));
+      mode: EXEC
+      next: send_digest
+  send_digest:
+    httpCall:
+      url: "https://functions.yandexcloud.net/d4e5pnr8eqcbi55b2vld"
+      method: POST
+      useServiceAccount: true
+      headers:
+        Content-Type: application/json
+      body: '\({digest: .digest} | tojson)'
+      output: '\({email_sender_result: .})'
+      next: done
+  done:
+    success: {}
