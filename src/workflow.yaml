@@ -33,6 +33,7 @@ steps:
       generate:
         temperature: 0.2
         maxTokens: 700
+        jsonObject: false
         messages:
           messages:
             - role: system
