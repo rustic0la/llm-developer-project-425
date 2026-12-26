@@ -6,6 +6,9 @@ from uuid import uuid4
 import ydb
 import ydb.iam
 
+from classifier import classify_text
+from pii import mask_pii
+
 CREATE_TICKET_SQL = """
   DECLARE $id AS Utf8;
   DECLARE $user_id AS Utf8;
@@ -41,11 +44,17 @@ def make_ticket(event):
 
 
 def save_ticket(pool, ticket):
+    label = classify_text(ticket["text"])
+    print(f"TICKET_GUARD action=create-ticket label={label}", flush=True)
+
+    if label != "safe":
+        raise ValueError(f"Создание тикета отклонено: {label}")
+
     params = {
         "$id": ticket["id"],
         "$user_id": ticket["user_id"],
         "$category": ticket["category"],
-        "$text": ticket["text"],
+        "$text": mask_pii(ticket["text"]),
         "$status": ticket["status"],
         "$created_at": (ticket["created_at"], ydb.PrimitiveType.Timestamp),
     }
